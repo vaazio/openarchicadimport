@@ -6,7 +6,7 @@ import {criarVista} from './vista.js';
 const $=id=>document.getElementById(id), pausa=ms=>new Promise(ok=>setTimeout(ok,ms));
 const mensagem=t=>{$('estado').textContent=t;};
 const nomes=['X','Y','Z'],formatar=v=>v.toLocaleString('pt-BR',{maximumSignificantDigits:6});
-let meta,vista,dados,estado,selecionado,solo,geracao=0,pronta=0,ticket=0,limites;
+let meta,vista,dados,estado,selecionado,solo,geracao=0,pronta=0,ticket=0,limites,pastaExterna='';
 const historico=[],historicoPlanta=[];
 const substituicoes=new Map(),rascunhos=[];
 function preencherTema(escuro){
@@ -337,6 +337,19 @@ async function iniciar(){
   meta=await enviar('inicio');estado={vinculos:meta.vinculos,excluidos:[],caixas:[],ilhas:false,y:meta.y,unidade:1,fator:1,corte:null,
     geral:{metodo:'collapse',valor:100},excecoes:{},contornos:false,semLinhas:[],trechos:[]};
   $('nome').value=meta.nome;$('nome').maxLength=meta.limiteNome;
+  async function escolherPastaExterna(){
+    const resposta=await enviar('escolherPastaExterna');
+    if(!resposta?.pasta)return false;
+    pastaExterna=resposta.pasta;$('caminhoPastaExterna').textContent=pastaExterna;
+    return true;
+  }
+  $('pastaExterna').onchange=async()=>{
+    const externa=$('pastaExterna').checked;
+    $('opcoesPastaExterna').hidden=!externa;
+    if(!externa)return;
+    try{if(!pastaExterna && !await escolherPastaExterna()){$('pastaExterna').checked=false;$('opcoesPastaExterna').hidden=true;}}catch(e){$('pastaExterna').checked=false;$('opcoesPastaExterna').hidden=true;mensagem(e.message);}
+  };
+  $('escolherPastaExterna').onclick=async()=>{try{await escolherPastaExterna();}catch(e){mensagem(e.message);}};
   planta=criarPlanta($('planta'),(id,e)=>selecionar(id,true,e));
   try{
     vista=criarVista({selecionar:(id,e)=>selecionar(id,true,e),contexto:abrirMenu,moverLimite:(c,fim)=>{limitesUI(c);if(fim)editar(()=>estado.corte=c);}});
@@ -398,9 +411,12 @@ async function iniciar(){
   $('criar').onclick=async()=>{if(pronta!==geracao)return;
     const nome=$('nome').value.trim();$('nome').value=nome;
     if(!nome || nome.length>meta.limiteNome){mensagem('Confira o nome do objeto.');$('nome').focus();return;}
+    const bibliotecaInterna=$('bibliotecaInterna').checked,pastaSelecionada=$('pastaExterna').checked;
+    if(!bibliotecaInterna && !pastaSelecionada){mensagem('Selecione pelo menos um destino para o objeto.');return;}
+    if(pastaSelecionada && !pastaExterna)try{if(!await escolherPastaExterna())return;}catch(e){mensagem(e.message);return;}
     $('criar').disabled=true;
     try{
-      const r=await enviar('criar',{id:ticket,vinculos:estado.vinculos,nome,acabamentos:dados.grupos.map(g=>substituicoes.get(g.id)??null),rascunhos,ocultas:[...escondidas]});
+      const r=await enviar('criar',{id:ticket,vinculos:estado.vinculos,nome,acabamentos:dados.grupos.map(g=>substituicoes.get(g.id)??null),rascunhos,ocultas:[...escondidas],bibliotecaInterna,pastaExterna:pastaSelecionada});
       if(r?.sugestao){$('nome').value=r.sugestao;$('nome').focus();mensagem('Nome em uso. Confirme a sugestão ou edite o nome.');}
     }catch(e){mensagem(e.message);}
     finally{$('criar').disabled=pronta!==geracao || !dados.final || $('comparar').value==='antes';}

@@ -4,6 +4,14 @@
 #include "GSUnID.hpp"
 #include "ResourceIds.hpp"
 #include "previa.hpp"
+#include "DGModule.hpp"
+#include "DGFileDlg.hpp"
+#include "ACAPI/Library/LibraryManager.hpp"
+#include "ACAPI/Library/GSMObject.hpp"
+#include "ACAPI/Library/LibPart.hpp"
+#include "GDLParamInterface.hpp"
+#include "GDLDefs.h"
+#include "VectorImage.hpp"
 #include <windows.h>
 #include <commdlg.h>
 #include <filesystem>
@@ -15,8 +23,21 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 namespace {
 void verificar(GSErrCode erro, const char* etapa)
 {
-    if (erro != NoError) throw std::runtime_error(std::string(etapa) + " (" + std::to_string(erro) + ")");
+    if (erro == NoError) return;
+    const char* codigo = "";
+    switch (erro) {
+        case APIERR_GENERAL: codigo = "APIERR_GENERAL: "; break;
+        case APIERR_NESTING: codigo = "APIERR_NESTING: "; break;
+        case APIERR_NOLIB: codigo = "APIERR_NOLIB: "; break;
+        case APIERR_READONLY: codigo = "APIERR_READONLY: "; break;
+        case APIERR_BADPARS: codigo = "APIERR_BADPARS: "; break;
+        default: break;
+    }
+    throw std::runtime_error(std::string(etapa) + " (" + codigo + std::to_string(erro) + ")");
 }
+
+static_assert(APIERR_NESTING == -2130312314);
+static_assert(APIERR_GENERAL == -2130313215);
 
 std::wstring unicode(const std::string& utf8)
 {
@@ -37,6 +58,7 @@ struct Opcoes {
     std::exception_ptr erroDialogo;
     bool eixoY = false;
     double escala = 1;
+    DestinosObjeto destinos;
 };
 
 void carregarMateriais(const aiScene& cena, Opcoes& op)
@@ -88,6 +110,8 @@ INT_PTR tratarSelecao(HWND h, UINT msg, WPARAM w, LPARAM l)
         for (auto& nome : op.superficies) enviar(105, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nome.c_str()));
         enviar(104, CB_SETCURSEL);
         enviar(105, CB_SETCURSEL, op.vinculos.front());
+        CheckDlgButton(h,106,BST_CHECKED);
+        EnableWindow(GetDlgItem(h,108),FALSE);
         return TRUE;
     }
     if (msg != WM_COMMAND) return FALSE;
@@ -96,6 +120,21 @@ INT_PTR tratarSelecao(HWND h, UINT msg, WPARAM w, LPARAM l)
         auto i = enviar(104, CB_GETCURSEL);
         if (LOWORD(w) == 104) enviar(105, CB_SETCURSEL, op.vinculos.at(i));
         if (LOWORD(w) == 105) op.vinculos.at(i) = static_cast<int>(enviar(105, CB_GETCURSEL));
+    }
+    if (LOWORD(w) == 107 && HIWORD(w) == BN_CLICKED) {
+        const bool externo=IsDlgButtonChecked(h,107)==BST_CHECKED;
+        EnableWindow(GetDlgItem(h,108),externo);
+        return TRUE;
+    }
+    if (LOWORD(w) == 108 && HIWORD(w) == BN_CLICKED) {
+        IO::Location pasta;
+        const auto* anterior=op.destinos.pastaExterna ? &*op.destinos.pastaExterna : nullptr;
+        if(DGBrowseForFolder(&pasta,anterior,GS::UniString("Selecionar pasta para o objeto",CC_UTF8))) {
+            op.destinos.pastaExterna=pasta;
+            CheckDlgButton(h,107,BST_CHECKED);
+            EnableWindow(GetDlgItem(h,108),TRUE);
+        }
+        return TRUE;
     }
     if (LOWORD(w) == IDOK) {
         if (enviar(101, LB_GETSELCOUNT) < 1) {
@@ -107,6 +146,16 @@ INT_PTR tratarSelecao(HWND h, UINT msg, WPARAM w, LPARAM l)
         constexpr double fatores[] = {1, 0.01, 0.001, 0.0254};
         op.escala = fatores[enviar(102, CB_GETCURSEL)];
         op.eixoY = enviar(103, CB_GETCURSEL) == 1;
+        op.destinos.bibliotecaInterna=IsDlgButtonChecked(h,106)==BST_CHECKED;
+        const bool externo=IsDlgButtonChecked(h,107)==BST_CHECKED;
+        if(!op.destinos.bibliotecaInterna && !externo) {
+            MessageBoxW(h,L"Selecione pelo menos um destino para o objeto.",L"Importar modelo",MB_OK);
+            return TRUE;
+        }
+        if(externo && !op.destinos.pastaExterna) {
+            MessageBoxW(h,L"Escolha a pasta externa para salvar o objeto.",L"Importar modelo",MB_OK);
+            return TRUE;
+        }
     }
     if (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL) {
         EndDialog(h, LOWORD(w));
@@ -153,13 +202,8 @@ void desenhar(const modelo::Resultado& r, Secao& simbolo)
     verificar(fechar, "Concluir simbolo");
 }
 
-void salvar(const std::wstring& nome, modelo::Resultado& r, const Opcoes& op)
+std::wstring salvarEm(const std::wstring& nome, modelo::Resultado& r, const Opcoes& op, const IO::Location& pasta)
 {
-    GS::Array<API_LibraryInfo> bibliotecas;
-    Int32 indice = -1;
-    verificar(ACAPI_LibraryManagement_GetLibraries(&bibliotecas, &indice), "Abrir biblioteca interna");
-    if (indice < 0 || static_cast<UIndex>(indice) >= bibliotecas.GetSize())
-        throw std::runtime_error("Biblioteca interna indisponivel.");
     API_LibPart lp {};
     lp.typeID = APILib_ObjectID;
     lp.isPlaceable = true;
@@ -194,23 +238,161 @@ void salvar(const std::wstring& nome, modelo::Resultado& r, const Opcoes& op)
     size_t id=1;
     for(const auto& p:r.pontos2d) planta<<"\nHOTSPOT2 "<<p[0]<<", "<<p[1]<<", "<<id++;
     GS::UniString script2d(planta.str().c_str());
-    lp.location = new IO::Location(bibliotecas[indice].location);
+    IO::Location local(pasta);
+    lp.location = &local;
+    // Create e Save devem receber o mesmo destino, vivo ate o fim da operacao.
+    const std::string destino = pasta.ToDisplayText().ToCStr(0,MaxUSize,CC_UTF8).Get();
     auto criar = ACAPI_LibraryPart_Create(&lp);
-    std::unique_ptr<IO::Location> local(lp.location);
-    verificar(criar, "Criar objeto na biblioteca");
+    if (criar == APIERR_NESTING)
+        throw std::runtime_error("Existe uma criação de objeto ainda aberta no Archicad (APIERR_NESTING). Salve o projeto e reinicie o Archicad antes de tentar novamente.");
+    verificar(criar, ("Criar objeto em " + destino).c_str());
+    GSErrCode etapa = NoError;
+    const char* nomeEtapa = "Gravar parametros";
     API_LibPartSection sec {};
     sec.sectType = API_SectParamDef;
-    verificar(ACAPI_LibraryPart_AddSection(&sec, parametros.dados, nullptr), "Gravar parametros");
+    etapa = ACAPI_LibraryPart_AddSection(&sec, parametros.dados, nullptr);
     sec.sectType = API_Sect2DDraw;
-    verificar(ACAPI_LibraryPart_AddSection(&sec, simbolo.dados, nullptr), "Gravar simbolo");
+    if (etapa == NoError) {
+        nomeEtapa = "Gravar simbolo";
+        etapa = ACAPI_LibraryPart_AddSection(&sec, simbolo.dados, nullptr);
+    }
     sec.sectType = API_Sect3DScript;
-    verificar(ACAPI_LibraryPart_AddSection(&sec, nullptr, &script3d), "Gravar geometria");
+    if (etapa == NoError) {
+        nomeEtapa = "Gravar geometria";
+        etapa = ACAPI_LibraryPart_AddSection(&sec, nullptr, &script3d);
+    }
     sec.sectType = API_Sect2DScript;
-    verificar(ACAPI_LibraryPart_AddSection(&sec, nullptr, &script2d), "Gravar script 2D");
-    verificar(ACAPI_LibraryPart_Save(&lp), "Salvar objeto");
-    std::wstring mensagem = L"Objeto criado na biblioteca interna: ";
-    mensagem += lp.docu_UName;
-    MessageBoxW(GetActiveWindow(), mensagem.c_str(), L"Importar modelo", MB_OK);
+    if (etapa == NoError) {
+        nomeEtapa = "Gravar script 2D";
+        etapa = ACAPI_LibraryPart_AddSection(&sec, nullptr, &script2d);
+    }
+    // O SDK exige Save mesmo se AddSection falhar, para encerrar a criacao.
+    const auto salvar = ACAPI_LibraryPart_Save(&lp);
+    if (etapa != NoError) verificar(etapa, (std::string(nomeEtapa) + " em " + destino +
+        (salvar == NoError ? "" : "; encerramento da criação também falhou: " + std::to_string(salvar))).c_str());
+    verificar(salvar, ("Salvar objeto em " + destino).c_str());
+    return lp.docu_UName;
+}
+
+template<class T>
+void verificarResultado(const ACAPI::Result<T>& resultado, const char* etapa)
+{
+    if(resultado.IsErr()) verificar(resultado.UnwrapErr().kind,etapa);
+}
+
+// Objetos externos usam a API de arquivos GSM, sem abrir o scratch global
+// de LibraryPart_Create. Uma falha aqui nao bloqueia a proxima importacao.
+std::wstring salvarExterno(const std::wstring& nome, const modelo::Resultado& r,
+                          const Opcoes& op, const IO::Location& pasta)
+{
+    GS::UniString caminho;
+    verificar(pasta.ToPath(&caminho),"Ler caminho da pasta externa");
+    const std::filesystem::path diretorio(caminho.ToUStr().Get());
+    if(!std::filesystem::is_directory(diretorio))
+        throw std::runtime_error("A pasta externa selecionada não existe.");
+    if(nome.empty() || nome.find_first_of(L"<>:\"/\\|?*")!=std::wstring::npos ||
+       nome.back()==L'.' || nome.back()==L' ')
+        throw std::runtime_error("O nome do objeto contém caracteres inválidos para um arquivo GSM.");
+    const auto arquivo=diretorio/(nome+L".gsm");
+    if(std::filesystem::exists(arquivo))
+        throw std::runtime_error("Já existe um arquivo GSM com esse nome na pasta externa. Escolha outro nome.");
+    if(r.materiais.size()>64) throw std::runtime_error("Selecione ate 64 materiais distintos por objeto.");
+
+    auto gerenciador=ACAPI::Library::GetLibraryManager();
+    verificarResultado(gerenciador,"Abrir gerenciador de objetos");
+    API_LibPart ancestral{};
+    auto pai=BL::BuiltInLibraryMainGuidContainer::GetInstance().GetUnIDWithNullRevGuid(BL::BuiltInLibPartID::ModelElementLibPartID);
+    CHCopyC(pai.ToUniString().ToCStr(),ancestral.ownUnID);
+    auto busca=ACAPI_LibraryPart_Search(&ancestral,false);
+    std::unique_ptr<IO::Location> localAncestral(ancestral.location);
+    verificar(busca,"Localizar subtipo do objeto");
+    auto parte=gerenciador->GetLibPartByLibInd(ancestral.index);
+    verificarResultado(parte,"Ler subtipo do objeto");
+    auto subtipo=gerenciador->GetGSMObjectOfLibPart(*parte);
+    verificarResultado(subtipo,"Abrir subtipo GSM");
+    auto parametros=subtipo->GetParameters();
+    verificarResultado(parametros,"Ler parametros do subtipo");
+    auto descricoes=subtipo->GetParameterDescriptions();
+    verificarResultado(descricoes,"Ler descricoes dos parametros");
+    verificar(parametros->ModifyParamA(r.largura),"Definir largura");
+    verificar(parametros->ModifyParamB(r.profundidade),"Definir profundidade");
+    for(auto id:r.materiais) {
+        const std::string parametro="sup_"+std::to_string(id);
+        verificar(parametros->AddVar(parametro.c_str(),ParT_Mater,false,0,0),"Adicionar parametro de superficie");
+        const auto indice=parametros->GetIndexOfName(parametro.c_str());
+        verificar(parametros->ModifyAttrVar(indice,ADB::CreateAttributeIndex(op.indices.at(op.vinculos.at(id)))),"Definir superficie");
+        descricoes->resize(parametros->GetVarNumber());
+        descricoes->at(indice)=GS::UniString(op.materiais.at(id).c_str());
+    }
+    Secao simbolo;
+    desenhar(r,simbolo);
+    VectorImage imagem;
+    imagem.ImportFromHandle(simbolo.dados);
+    std::ostringstream planta;
+    planta.imbue(std::locale::classic());
+    planta<<std::setprecision(15)<<"MUL2 A / "<<r.largura<<", B / "<<r.profundidade<<"\nFRAGMENT2 ALL, 0";
+    size_t id=1;
+    for(const auto& p:r.pontos2d) planta<<"\nHOTSPOT2 "<<p[0]<<", "<<p[1]<<", "<<id++;
+    // Equivalente aos pontos automaticos de insercao do fluxo interno.
+    if(r.pontos2d.empty()) {
+        for(double x:{0.0,r.largura}) for(double y:{0.0,r.profundidade})
+            planta<<"\nHOTSPOT2 "<<x<<", "<<y<<", "<<id++;
+        planta<<"\nHOTSPOT2 "<<r.largura/2<<", "<<r.profundidade/2<<", "<<id++;
+    }
+    const GS::UniString script2d(planta.str().c_str());
+    const GS::UniString script3d(r.script.c_str());
+    const IO::Location destino(GS::UniString(arquivo.c_str()));
+    bool criado=false;
+    try {
+        auto objeto=ACAPI::Library::GSMObject::CreateNew(destino,*subtipo);
+        verificarResultado(objeto,"Criar arquivo GSM externo");
+        criado=true;
+        auto gravacao=objeto->Modify([&](ACAPI::Library::GSMObject::Modifier& modificador)->GSErrCode {
+            if(auto resultado=modificador.SetPlaceable(true); resultado.IsErr()) return resultado.UnwrapErr().kind;
+            if(auto resultado=modificador.SetIsSubtype(false); resultado.IsErr()) return resultado.UnwrapErr().kind;
+            if(auto resultado=modificador.SetParameters(*parametros,*descricoes); resultado.IsErr()) return resultado.UnwrapErr().kind;
+            if(auto resultado=modificador.Set2DVectorImage(imagem); resultado.IsErr()) return resultado.UnwrapErr().kind;
+            if(auto resultado=modificador.Set3DScript(script3d); resultado.IsErr()) return resultado.UnwrapErr().kind;
+            if(auto resultado=modificador.Set2DScript(script2d); resultado.IsErr()) return resultado.UnwrapErr().kind;
+            return NoError;
+        });
+        verificarResultado(gravacao,"Gravar conteudo do arquivo GSM externo");
+        auto leitura=gerenciador->LoadGSMObjectFromFile(destino);
+        verificarResultado(leitura,"Conferir arquivo GSM gravado");
+        if(!leitura->Has3DScript() || !leitura->Has2DScript())
+            throw std::runtime_error("O arquivo GSM foi criado sem os scripts esperados.");
+    } catch(...) {
+        // Libera os objetos GSM antes de remover apenas o arquivo desta tentativa.
+        if(criado) {
+            std::error_code erro;
+            std::filesystem::remove(arquivo,erro);
+            if(erro) ACAPI_WriteReport("OPENARCHICADIMPORT: nao foi possivel remover o GSM externo incompleto.",false);
+        }
+        throw;
+    }
+    return arquivo.wstring();
+}
+
+void salvar(const std::wstring& nome, modelo::Resultado& r, const Opcoes& op, const DestinosObjeto& destinos)
+{
+    std::vector<std::wstring> salvos;
+    if(destinos.bibliotecaInterna) {
+        GS::Array<API_LibraryInfo> bibliotecas;
+        Int32 indice=-1;
+        verificar(ACAPI_LibraryManagement_GetLibraries(&bibliotecas,&indice),"Abrir biblioteca interna");
+        if(indice<0 || static_cast<UIndex>(indice)>=bibliotecas.GetSize())
+            throw std::runtime_error("Biblioteca interna indisponível.");
+        const auto& interna=bibliotecas[indice];
+        if(interna.libraryType!=API_EmbeddedLibrary || !interna.available || interna.readOnly)
+            throw std::runtime_error("A biblioteca interna do projeto não está disponível para gravação.");
+        salvos.push_back(L"Biblioteca interna: "+salvarEm(nome,r,op,interna.location));
+    }
+    if(destinos.pastaExterna) {
+        salvos.push_back(L"Pasta externa: "+salvarExterno(nome,r,op,*destinos.pastaExterna));
+    }
+    std::wstring mensagem=L"Objeto criado em:\n";
+    for(size_t i=0;i<salvos.size();++i) mensagem+=(i?L"\n":L"")+salvos[i];
+    MessageBoxW(GetActiveWindow(),mensagem.c_str(),L"Importar modelo",MB_OK);
 }
 
 // A cópia conserva a trama vetorial, reflexos e referência de textura da base.
@@ -236,7 +418,7 @@ int duplicarSuperficie(const nlohmann::json& dados,const Opcoes& origem)
 }
 
 void gravarComSuperficies(ResultadoPrevia& previa,const nlohmann::json& q,const Opcoes& origem,
-                          std::map<std::string,int>& criadas)
+                          std::map<std::string,int>& criadas,const DestinosObjeto& destinos)
 {
     const auto& escolhas=q.at("acabamentos");
     const auto& copias=q.at("rascunhos");
@@ -268,7 +450,7 @@ void gravarComSuperficies(ResultadoPrevia& previa,const nlohmann::json& q,const 
         if(!criadas.contains(chave))criadas[chave]=duplicarSuperficie(dados,origem);
         v=static_cast<int>(op.indices.size());op.indices.push_back(criadas.at(chave));
     }
-    salvar(previa.nome,resultado,op);
+    salvar(previa.nome,resultado,op,destinos);
 }
 
 void importar(bool simples)
@@ -324,8 +506,8 @@ void importar(bool simples)
             cor={caneta.rgb.f_red,caneta.rgb.f_green,caneta.rgb.f_blue};
         abrirPrevia(op.partes, {{"nome",nomeInicial.ToCStr(0,MaxUSize,CC_UTF8).Get()},
                                       {"limiteNome",std::size(limiteNome.docu_UName)-1},{"caneta",cor},{"materiais",materiais},{"superficies",op.superficiesPrevia},
-                                      {"vinculos",op.vinculos},{"y",op.eixoY }}, [&](ResultadoPrevia& previa,const nlohmann::json& q){
-            gravarComSuperficies(previa,q,op,criadas);
+                                      {"vinculos",op.vinculos},{"y",op.eixoY }}, [&](ResultadoPrevia& previa,const nlohmann::json& q,const DestinosObjeto& destinos){
+            gravarComSuperficies(previa,q,op,criadas,destinos);
         });
         return;
     }
@@ -336,7 +518,7 @@ void importar(bool simples)
     std::vector<modelo::Face> faces;
     for (auto i : op.selecionadas) adicionar(op.partes[i], op.escala, op.eixoY, faces);
     auto resultado = modelo::converter(faces);
-    salvar(caminho.stem().wstring(), resultado, op);
+    salvar(caminho.stem().wstring(), resultado, op, op.destinos);
 }
 
 GSErrCode comando(const API_MenuParams* menu)

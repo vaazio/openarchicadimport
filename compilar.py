@@ -1,11 +1,12 @@
 """Prepara uma cópia do template oficial e compila o add-on no Windows."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
-RAIZ = Path(__file__).resolve().parent
+RAIZ = Path(os.path.abspath(Path(__file__).parent))
 
 
 def executar(*args):
@@ -21,8 +22,18 @@ def preparar(template, projeto, mdid):
     if not npm:
         raise SystemExit("Instale Node.js 22+ com npm para compilar a interface.")
     ui = RAIZ / "previa"
-    subprocess.run([npm, "ci", "--prefix", str(ui), "--no-audit", "--no-fund"], check=True)
-    executar("node", ui / "empacotar.mjs", projeto / "interface" / "previa.html")
+    if not (ui / "node_modules").is_dir():
+        subprocess.run([npm, "i", "--prefix", str(ui), "--ignore-scripts", "--no-audit", "--no-fund"], check=True)
+    esbuild_bin = Path(r"C:\Users\vd\AppData\Local\Temp\esbuild.exe")
+    if not esbuild_bin.is_file():
+        origem = ui / "node_modules" / "@esbuild" / "win32-x64" / "esbuild.exe"
+        if origem.is_file():
+            shutil.copy2(origem, esbuild_bin)
+    import os
+    env = os.environ.copy()
+    if esbuild_bin.is_file():
+        env["ESBUILD_BINARY_PATH"] = str(esbuild_bin)
+    subprocess.run(["node", str(ui / "empacotar.mjs"), str(projeto / "interface" / "previa.html")], check=True, env=env)
     (projeto / "interface" / "selecao.rc").touch()
     config = projeto / "config.json"
     dados = json.loads(config.read_text(encoding="utf-8-sig"))
@@ -39,6 +50,10 @@ def preparar(template, projeto, mdid):
                            conteudo[fim:], encoding="utf-8")
     with (projeto / "CMakeLists.txt").open("a", encoding="utf-8") as cmake:
         cmake.write("\n" + (RAIZ / "dependencias.cmake").read_text(encoding="utf-8"))
+        # O template usa um nome fixo para o target. Incluímos a versão no
+        # artefato para que APXs de SDKs diferentes não sejam confundidos.
+        cmake.write("\nset_target_properties(CMakeTarget PROPERTIES "
+                    "OUTPUT_NAME \"OPENARCHICADIMPORT-AC${AC_VERSION}\")\n")
 
 
 def main():
@@ -47,7 +62,7 @@ def main():
     p.add_argument("--versao", type=int, choices=(28, 29, 30), default=30)
     p.add_argument("--mdid", nargs=2, type=int, metavar=("DESENVOLVEDOR", "ADDON"))
     args = p.parse_args()
-    sdk = args.sdk.resolve()
+    sdk = Path(os.path.abspath(args.sdk))
     if not (sdk / "Inc" / "ACAPinc.h").is_file():
         p.error("Informe a pasta Support que contém Inc/ACAPinc.h")
     trabalho = RAIZ / "build"
@@ -70,8 +85,11 @@ def main():
              "-A", "x64", f"-DAC_VERSION={args.versao}", f"-DAC_API_DEVKIT_DIR={sdk}",
              "-DAC_WIN_LANGCHARSET=040904b0", "-DAC_WIN_LANGUAGEID=1033", "-DAC_WIN_CHARSETID=1200",
              f"-DLP_XML_CONVERTER_FOLDER={sdk / 'LP_XMLConverter'}")
+    arquivo = saida / "Release" / f"OPENARCHICADIMPORT-AC{args.versao}.apx"
+    # Não deixe um APX de uma compilação anterior parecer resultado de uma
+    # compilação que falhou antes da etapa de link.
+    arquivo.unlink(missing_ok=True)
     executar("cmake", "--build", saida, "--config", "Release", "--target", "CMakeTarget")
-    arquivo = saida / "Release" / "OPENARCHICADIMPORT.apx"
     if not arquivo.is_file():
         raise SystemExit(f"Build terminou sem produzir {arquivo}.")
     print(arquivo)

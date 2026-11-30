@@ -4,6 +4,7 @@
 #include "AppearanceManager/DGAppearanceManager.hpp"
 #include "DGBrowser.hpp"
 #include "DGCheckItem.hpp"
+#include "DGFileDlg.hpp"
 #include "previa.hpp"
 #include "reducao.hpp"
 #include <condition_variable>
@@ -260,6 +261,15 @@ public:
 class Janela final : public DG::ModalDialog,public DG::PanelObserver {
     DG::Browser browser;
     Processamento processamento;
+    std::optional<IO::Location> pastaExterna;
+    Json escolherPastaExterna()
+    {
+        IO::Location pasta;
+        const auto* anterior=pastaExterna ? &*pastaExterna : nullptr;
+        if (!DGBrowseForFolder(&pasta,anterior,GS::UniString("Selecionar pasta para o objeto",CC_UTF8))) return nullptr;
+        pastaExterna=pasta;
+        return Json{{"pasta",pasta.ToDisplayText().ToCStr(0,MaxUSize,CC_UTF8).Get()}};
+    }
     std::string escolherSuperficie(const Json& q,const Json& superficies)
     {
         // A âncora nativa existe apenas durante o popup e acompanha o botão HTML, mesmo após rolagem.
@@ -298,6 +308,7 @@ public:
                 if(acao=="inicio"){auto dados=meta;dados["escuro"]=DG::IsDarkMode();resposta=dados.dump();}
                 else if(acao=="tema") resposta=DG::IsDarkMode()?"true":"false";
                 else if(acao=="superficie") resposta=escolherSuperficie(q,meta.at("superficies"));
+                else if(acao=="escolherPastaExterna") resposta=escolherPastaExterna().dump();
                 else if(acao=="editar") resposta=std::to_string(processamento.atualizar(q));
                 else if(acao=="ler") resposta=processamento.ler(q.at("id"));
                 else if(acao=="cancelar") PostCloseRequest(Cancel);
@@ -315,7 +326,15 @@ public:
                     ResultadoPrevia saida;
                     saida.nome=livre;
                     if(!processamento.obter(q.at("id"),q.at("ocultas").get<std::set<size_t>>(),saida)) throw std::runtime_error("Aguarde a atualização da prévia.");
-                    saida.vinculos=std::move(vinculos);gravar(saida,q);PostCloseRequest(Accept);
+                    DestinosObjeto destinos;
+                    destinos.bibliotecaInterna=q.value("bibliotecaInterna",true);
+                    if(q.value("pastaExterna",false)) {
+                        if(!pastaExterna) throw std::runtime_error("Escolha a pasta externa para salvar o objeto.");
+                        destinos.pastaExterna=*pastaExterna;
+                    }
+                    if(!destinos.bibliotecaInterna && !destinos.pastaExterna)
+                        throw std::runtime_error("Selecione pelo menos um destino para o objeto.");
+                    saida.vinculos=std::move(vinculos);gravar(saida,q,destinos);PostCloseRequest(Accept);
                 }
                 return new JS::Value(GS::UniString(resposta.c_str(),CC_UTF8));
             } catch(const std::exception& e){return new JS::Value(GS::UniString(Json{{"erro",e.what()}}.dump().c_str(),CC_UTF8));}
